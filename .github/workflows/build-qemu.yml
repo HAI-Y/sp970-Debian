@@ -1,0 +1,66 @@
+name: build-sp970-debian-qemu
+
+# 备选流水线：当 ubuntu-24.04-arm（原生 arm64）在你的账号下不可用时用这个。
+# 在 x86 上通过 qemu-aarch64-static 模拟执行 arm64 的 debootstrap second-stage，
+# 速度慢（约 20-40 分钟/job），但兼容性最好。
+#
+# 用法：Actions → build-sp970-debian-qemu → Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      releases:
+        description: '构建哪些版本（空格分隔：bookworm trixie）'
+        default: 'bookworm'
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [bookworm, trixie]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner
+        run: |
+          uname -a
+          echo "cores=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')G"
+          df -h / | tail -1
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap debian-archive-keyring e2fsprogs \
+            android-sdk-libsparse-utils git curl ca-certificates qemu-user-static
+          ls -l /usr/share/keyrings/debian-archive-keyring.gpg
+          which debootstrap mkfs.ext2 mkfs.ext4 img2simg resize2fs e2fsck qemu-aarch64-static
+
+      - name: Build ${{ matrix.release }}
+        run: sudo -E bash build-ci.sh ${{ matrix.release }}
+        env:
+          MIRROR: http://deb.debian.org/debian
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          cp -v files/*.bin files/*.tgz out/ 2>/dev/null || true
+          cp -v build-*.log out/ 2>/dev/null || true
+          ls -la out/ || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp970-debian-qemu-${{ matrix.release }}
+          path: out/*
+          retention-days: 14
+          if-no-files-found: warn

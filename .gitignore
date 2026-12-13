@@ -1,0 +1,11 @@
+# 构建中间产物（CI 自己生成，不要提交）
+work/
+files/
+out/
+upstream/
+build-*.log
+flash.log
+*.raw
+
+# 本机临时
+*.zip

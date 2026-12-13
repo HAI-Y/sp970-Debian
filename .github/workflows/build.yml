@@ -1,0 +1,76 @@
+name: build-sp970-debian
+
+# 复刻 antnesswcm/sp970-debian 的构建流程，产出可直接 fastboot 刷入的
+# boot.bin + rootfs.bin（Android sparse 格式）。
+#
+# 触发：手动 Run workflow，或 push 到 main
+# 产物：Actions 页面每个 job 底部的 Artifacts（sp970-debian-bookworm / -trixie）
+
+on:
+  workflow_dispatch:
+    inputs:
+      releases:
+        description: '构建哪些版本（空格分隔：bookworm trixie）'
+        default: 'bookworm trixie'
+        required: true
+  push:
+    branches: [main]
+    paths:
+      - 'build-ci.sh'
+      - 'overlay/**'
+      - '.github/workflows/**'
+
+jobs:
+  build:
+    # 原生 arm64 runner：debootstrap 直接跑，不需要 qemu，比 x86 + 模拟快很多。
+    # 若该 label 在你的账号下不可用，改成 ubuntu-24.04 即可
+    #（build-ci.sh 会自动切到 --foreign + qemu-aarch64-static 分支）。
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [bookworm, trixie]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner
+        run: |
+          uname -a
+          echo "cores=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')G"
+          df -h / | tail -1
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap debian-archive-keyring e2fsprogs \
+            android-sdk-libsparse-utils git curl ca-certificates qemu-user-static
+          ls -l /usr/share/keyrings/debian-archive-keyring.gpg
+          which debootstrap mkfs.ext2 mkfs.ext4 img2simg resize2fs e2fsck
+
+      - name: Build ${{ matrix.release }}
+        run: |
+          sudo -E bash build-ci.sh ${{ matrix.release }}
+        env:
+          MIRROR: http://deb.debian.org/debian
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          cp -v files/*.bin files/*.tgz out/ 2>/dev/null || true
+          cp -v build-*.log out/ 2>/dev/null || true
+          ls -la out/ || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sp970-debian-${{ matrix.release }}
+          path: out/*
+          retention-days: 14
+          if-no-files-found: warn
