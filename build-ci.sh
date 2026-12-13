@@ -101,15 +101,11 @@ trap cleanup_mounts EXIT
 # =============================================================================
 step "5. 装包（复刻作者 setup.sh，trixie 容错）"
 # 必需包：装不上直接失败
-PKGS_REQ="
-bridge-utils dnsmasq-base hostapd iptables libmbim-utils libqmi-utils
-locales modemmanager net-tools network-manager openssh-server python3
-sudo systemd-timesyncd tar tzdata unzip wireguard-tools
-"
+# 必须单行：这个变量会被内插进 `chroot ... bash -c "..."` 的字符串里，
+# 一旦带换行，bash -c 会把包名当成独立命令执行（apt-get 收到 0 个包）。
+PKGS_REQ="bridge-utils dnsmasq-base hostapd iptables libmbim-utils libqmi-utils locales modemmanager net-tools network-manager openssh-server python3 sudo systemd-timesyncd tar tzdata unzip wireguard-tools"
 # 可选包：trixie 里可能改名/移除，装不上只警告
-PKGS_OPT="
-libconfig9 libpcsclite1 pcscd netcat-traditional qrtr-tools rmtfs wpasupplicant
-"
+PKGS_OPT="libconfig9 libpcsclite1 pcscd netcat-traditional qrtr-tools rmtfs wpasupplicant"
 
 chroot "$ROOTFS" $QEMU_CMD /bin/bash -c '
 set -e
