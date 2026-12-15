@@ -1,0 +1,89 @@
+name: build-kernel-xfrm
+
+# 在 GitHub Actions 上交叉编译 6.12.1-msm8916，开启 XFRM/IPsec（SP970 VoLTE 修复）
+# 触发：push 到 kernel-xfrm 分支，或手动 Run workflow
+on:
+  push:
+    branches: [kernel-xfrm]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential bison flex libssl-dev libelf-dev bc
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Fetch linux msm8916/6.12.1
+        run: |
+          curl -L --retry 5 -sS -o linux.tar.gz \
+            https://codeload.github.com/msm8916-mainline/linux/tar.gz/refs/heads/msm8916/6.12.1
+          tar xzf linux.tar.gz
+          mv linux-msm8916-6.12.1 linux-6.12.1
+          head -5 linux-6.12.1/Makefile
+
+      - name: Configure (base pmOS config + XFRM)
+        run: |
+          cd linux-6.12.1
+          base64 -d ../kernel/config.xz.b64 | xz -d > .config
+          scripts/config \
+            --enable XFRM_USER --enable INET_ESP --enable INET6_ESP \
+            --enable INET_AH --enable INET6_AH \
+            --enable CRYPTO_SEQIV --enable CRYPTO_ECHAINIV \
+            --enable XFRM_STATISTICS --enable IPV6
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "=== key options ==="
+          grep -E '^(CONFIG_(XFRM|XFRM_USER|XFRM_STATISTICS|INET_ESP|INET6_ESP|INET_AH|INET6_AH|CRYPTO_SEQIV|CRYPTO_ECHAINIV|IPV6|LOCALVERSION)=|# CONFIG_(XFRM_USER|INET_ESP|INET6_ESP|INET_AH|INET6_AH) is not set)' .config
+          echo "=== kernelrelease ==="
+          make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease
+
+      - name: Build Image
+        run: |
+          cd linux-6.12.1
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
+          ls -l arch/arm64/boot/Image
+          cp .config ../config-6.12.1-msm8916-xfrm
+          gzip -9 -n -c arch/arm64/boot/Image > ../vmlinuz-6.12.1-msm8916-xfrm
+
+      - name: Verify
+        run: |
+          set -e
+          ls -l vmlinuz-6.12.1-msm8916-xfrm
+          zcat vmlinuz-6.12.1-msm8916-xfrm > /tmp/Image.raw
+          ls -l /tmp/Image.raw
+          strings /tmp/Image.raw | grep -m1 '^Linux version '
+          grep -E '^CONFIG_(XFRM_USER|INET_ESP|INET6_ESP)=y' config-6.12.1-msm8916-xfrm
+          sha256sum vmlinuz-6.12.1-msm8916-xfrm config-6.12.1-msm8916-xfrm | tee sha256sum.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-6.12.1-msm8916-xfrm
+          name: Linux 6.12.1-msm8916 + XFRM/IPsec
+          body: |
+            6.12.1-msm8916 kernel rebuilt with CONFIG_XFRM_USER/INET_ESP/INET6_ESP/INET_AH/INET6_AH=y
+            (SP970 VoLTE IPsec fix). Flash as /boot/vmlinuz; existing modules unchanged.
+          files: |
+            vmlinuz-6.12.1-msm8916-xfrm
+            config-6.12.1-msm8916-xfrm
+            sha256sum.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmlinuz-6.12.1-msm8916-xfrm
+          path: |
+            vmlinuz-6.12.1-msm8916-xfrm
+            config-6.12.1-msm8916-xfrm
+            sha256sum.txt
