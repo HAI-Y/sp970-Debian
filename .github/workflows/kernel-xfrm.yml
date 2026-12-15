@@ -56,6 +56,15 @@ jobs:
           cp .config ../config-6.12.1-msm8916-xfrm
           gzip -9 -n -c arch/arm64/boot/Image > ../vmlinuz-6.12.1-msm8916-xfrm
 
+      - name: Build modules (compat with IPv6 built-in)
+        run: |
+          cd linux-6.12.1
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) modules
+          cp net/ipv6/netfilter/nf_defrag_ipv6.ko ../nf_defrag_ipv6.ko
+          cp net/ipv6/netfilter/nf_reject_ipv6.ko ../nf_reject_ipv6.ko
+          ls -l ../nf_defrag_ipv6.ko ../nf_reject_ipv6.ko
+          strings ../nf_defrag_ipv6.ko | grep -E 'vermagic|icmpv6' | head -5 || true
+
       - name: Verify
         run: |
           set -e
@@ -64,7 +73,7 @@ jobs:
           ls -l /tmp/Image.raw
           strings /tmp/Image.raw | grep -m1 '^Linux version '
           grep -E '^CONFIG_(XFRM_USER|INET_ESP|INET6_ESP)=y' config-6.12.1-msm8916-xfrm
-          sha256sum vmlinuz-6.12.1-msm8916-xfrm config-6.12.1-msm8916-xfrm | tee sha256sum.txt
+          sha256sum vmlinuz-6.12.1-msm8916-xfrm config-6.12.1-msm8916-xfrm nf_defrag_ipv6.ko nf_reject_ipv6.ko | tee sha256sum.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -77,6 +86,8 @@ jobs:
           files: |
             vmlinuz-6.12.1-msm8916-xfrm
             config-6.12.1-msm8916-xfrm
+            nf_defrag_ipv6.ko
+            nf_reject_ipv6.ko
             sha256sum.txt
 
       - name: Upload artifact
@@ -86,4 +97,6 @@ jobs:
           path: |
             vmlinuz-6.12.1-msm8916-xfrm
             config-6.12.1-msm8916-xfrm
+            nf_defrag_ipv6.ko
+            nf_reject_ipv6.ko
             sha256sum.txt
