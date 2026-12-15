@@ -64,6 +64,14 @@ jobs:
           cp net/ipv6/netfilter/nf_reject_ipv6.ko ../nf_reject_ipv6.ko
           ls -l ../nf_defrag_ipv6.ko ../nf_reject_ipv6.ko
           strings ../nf_defrag_ipv6.ko | grep -E 'vermagic|icmpv6' | head -5 || true
+          rm -rf ../modout
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../modout modules_install
+          cd ../modout/lib/modules
+          ls | head
+          tar czf ../../../modules-6.12.1-msm8916-xfrm.tar.gz --exclude=build --exclude=source 6.12.1-msm8916
+          cd ../../..
+          ls -lh modules-6.12.1-msm8916-xfrm.tar.gz
+          tar tzf modules-6.12.1-msm8916-xfrm.tar.gz | grep -E 'wcn36xx.ko|modules.dep$' | head -5
 
       - name: Verify
         run: |
@@ -73,7 +81,7 @@ jobs:
           ls -l /tmp/Image.raw
           strings /tmp/Image.raw | grep -m1 '^Linux version '
           grep -E '^CONFIG_(XFRM_USER|INET_ESP|INET6_ESP)=y' config-6.12.1-msm8916-xfrm
-          sha256sum vmlinuz-6.12.1-msm8916-xfrm config-6.12.1-msm8916-xfrm nf_defrag_ipv6.ko nf_reject_ipv6.ko | tee sha256sum.txt
+          sha256sum vmlinuz-6.12.1-msm8916-xfrm config-6.12.1-msm8916-xfrm nf_defrag_ipv6.ko nf_reject_ipv6.ko modules-6.12.1-msm8916-xfrm.tar.gz | tee sha256sum.txt
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -88,6 +96,7 @@ jobs:
             config-6.12.1-msm8916-xfrm
             nf_defrag_ipv6.ko
             nf_reject_ipv6.ko
+            modules-6.12.1-msm8916-xfrm.tar.gz
             sha256sum.txt
 
       - name: Upload artifact
@@ -99,4 +108,5 @@ jobs:
             config-6.12.1-msm8916-xfrm
             nf_defrag_ipv6.ko
             nf_reject_ipv6.ko
+            modules-6.12.1-msm8916-xfrm.tar.gz
             sha256sum.txt
