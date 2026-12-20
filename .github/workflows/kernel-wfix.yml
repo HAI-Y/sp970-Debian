@@ -1,0 +1,115 @@
+name: build-kernel-wfix
+
+# 在 GitHub Actions 上交叉编译 6.12.1-msm8916-wfix：
+# 基于 msm8916-mainline/linux msm8916/6.12.1，叠加 6.12.y 稳定分支的 wcn36xx 修复
+# （TX ack 定时器 UAF、HAL 响应堆溢出、PRINT_REG/TRIGGER_BA 越界读、chan_survey 分配大小）
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential bison flex libssl-dev libelf-dev bc patch kmod
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Fetch linux msm8916/6.12.1 and apply wcn36xx fixes
+        run: |
+          set -e
+          curl -L --retry 5 -sS -o linux.tar.gz \
+            https://codeload.github.com/msm8916-mainline/linux/tar.gz/refs/heads/msm8916/6.12.1
+          tar xzf linux.tar.gz
+          mv linux-msm8916-6.12.1 linux-6.12.1
+          cd linux-6.12.1
+          for p in ../kernel/patches/*.patch; do
+            echo "=== applying $p"
+            patch -p1 --fuzz=0 < "$p"
+          done
+          head -5 Makefile
+
+      - name: Configure (base config + XFRM, LOCALVERSION=-msm8916-wfix)
+        run: |
+          set -e
+          cd linux-6.12.1
+          base64 -d ../kernel/config.xz.b64 | xz -d > .config
+          scripts/config \
+            --enable XFRM_USER --enable INET_ESP --enable INET6_ESP \
+            --enable INET_AH --enable INET6_AH \
+            --enable CRYPTO_SEQIV --enable CRYPTO_ECHAINIV \
+            --enable XFRM_STATISTICS --enable IPV6 \
+            --set-str LOCALVERSION "-msm8916-wfix"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "=== key options ==="
+          grep -E '^(CONFIG_(XFRM|XFRM_USER|XFRM_STATISTICS|INET_ESP|INET6_ESP|INET_AH|INET6_AH|CRYPTO_SEQIV|CRYPTO_ECHAINIV|IPV6|LOCALVERSION)=|# CONFIG_(XFRM_USER|INET_ESP|INET6_ESP|INET_AH|INET6_AH) is not set)' .config
+          echo "=== kernelrelease ==="
+          make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease
+
+      - name: Build Image and modules
+        run: |
+          set -e
+          cd linux-6.12.1
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image modules
+          ls -l arch/arm64/boot/Image
+          cp .config ../config-6.12.1-msm8916-wfix
+          gzip -9 -n -c arch/arm64/boot/Image > ../vmlinuz-6.12.1-msm8916-wfix
+          rm -rf ../modout
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../modout modules_install
+          cd ../modout/lib/modules
+          ls
+          tar czf ../../../modules-6.12.1-msm8916-wfix.tar.gz --exclude=build --exclude=source 6.12.1-msm8916-wfix
+          cd ../../..
+          ls -lh vmlinuz-6.12.1-msm8916-wfix modules-6.12.1-msm8916-wfix.tar.gz
+          tar tzf modules-6.12.1-msm8916-wfix.tar.gz | grep -E 'wcn36xx\.ko|wcnss_ctrl\.ko|modules\.dep$'
+          echo "ko_count=$(tar tzf modules-6.12.1-msm8916-wfix.tar.gz | grep -c '\.ko$')"
+
+      - name: Verify
+        run: |
+          set -e
+          zcat vmlinuz-6.12.1-msm8916-wfix > /tmp/Image.raw
+          ls -l /tmp/Image.raw
+          strings /tmp/Image.raw | grep -m1 '^Linux version '
+          grep -E '^CONFIG_(LOCALVERSION|XFRM_USER|INET_ESP|INET6_ESP)=' config-6.12.1-msm8916-wfix
+          strings modout/lib/modules/6.12.1-msm8916-wfix/kernel/drivers/net/wireless/ath/wcn36xx/wcn36xx.ko | grep -m1 '^vermagic='
+          sha256sum vmlinuz-6.12.1-msm8916-wfix config-6.12.1-msm8916-wfix modules-6.12.1-msm8916-wfix.tar.gz | tee sha256sum.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-6.12.1-msm8916-wfix
+          name: Linux 6.12.1-msm8916-wfix (wcn36xx stability fixes)
+          body: |
+            6.12.1-msm8916 kernel rebuilt with 6.12.y stable wcn36xx fixes cherry-picked:
+            - wifi: wcn36xx: fix channel survey memory allocation size (6200d947)
+            - wifi: wcn36xx: fix heap overflow from oversized firmware HAL response (88a240d8)
+            - wifi: wcn36xx: fix OOB read from firmware count in PRINT_REG_INFO indication (df2187ac)
+            - wifi: wcn36xx: fix OOB read from short trigger BA firmware response (b5e6f219)
+            - wifi: wcn36xx: Fix potential use-after-free in TX ack timer teardown (d9be5e75)
+
+            Kernel release: 6.12.1-msm8916-wfix. Install modules-6.12.1-msm8916-wfix.tar.gz to /lib/modules/
+            (depmod -a 6.12.1-msm8916-wfix) and replace /boot/vmlinuz.
+          files: |
+            vmlinuz-6.12.1-msm8916-wfix
+            config-6.12.1-msm8916-wfix
+            modules-6.12.1-msm8916-wfix.tar.gz
+            sha256sum.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmlinuz-6.12.1-msm8916-wfix
+          path: |
+            vmlinuz-6.12.1-msm8916-wfix
+            config-6.12.1-msm8916-wfix
+            modules-6.12.1-msm8916-wfix.tar.gz
+            sha256sum.txt
