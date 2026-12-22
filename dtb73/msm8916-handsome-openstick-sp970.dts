@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Handsome OpenStick SP970 - MSM8916 4G USB stick
+ *
+ *   - Wi-Fi/BT: WCN3660b (pronto v2)
+ *   - Reset button: GPIO 107 (active low)
+ *   - LEDs: wifi=28, internet=10, os=9, sim-select=114
+ *   - eMMC: sdhc_1
+ */
+
+/dts-v1/;
+
+#include "msm8916-handsome-openstick-common.dtsi"
+
+/ {
+	model = "Handsome OpenStick SP970";
+	compatible = "handsome,sp970", "qcom,msm8916";
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_default>;
+
+		reset {
+			label = "Restart";
+			gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_leds_default>;
+
+		sim_sel: sim-sel {
+			label = "sim:sel";
+			gpios = <&tlmm 114 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		wifi {
+			label = "blue:wifi";
+			gpios = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "phy0tx";
+			default-state = "off";
+		};
+
+		net4g {
+			label = "green:4g";
+			gpios = <&tlmm 10 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		os {
+			label = "red:os";
+			gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "heartbeat";
+			default-state = "on";
+		};
+	};
+};
+
+&wcnss {
+	status = "okay";
+};
+
+&wcnss_iris {
+	compatible = "qcom,wcn3660b";
+};
+
+&wcnss_mem {
+	status = "okay";
+};
+
+&tlmm {
+	gpio_leds_default: gpio-leds-default-state {
+		pins = "gpio28", "gpio10", "gpio9", "gpio114";
+		function = "gpio";
+		bias-disable;
+	};
+
+	gpio_keys_default: gpio-keys-default-state {
+		pins = "gpio107";
+		function = "gpio";
+
+		drive-strength = <8>;
+		input-enable;
+		bias-pull-up;
+	};
+};
