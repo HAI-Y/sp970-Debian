@@ -1,0 +1,127 @@
+name: build-kernel-wfix3
+
+# 在 GitHub Actions 上交叉编译 7.3.0-msm8916-wfix3：
+# 基于 msm8916-mainline/linux 的 wip/msm8916/7.3 分支（Linux 7.3）。
+# 该分支已包含此前 6.12.1 上手工 cherry-pick 的 5 个 wcn36xx 修复
+# （含 2026-09 的 TX ack timer UAF、0bd50e36 chan_survey 内嵌分配重构），
+# 只需叠加 06-wcn36xx-tx-stall-recovery.patch（TX 卡死检测 + DXE TX 通道原地恢复）。
+on:
+  push:
+    branches: [kernel-w73]
+    paths:
+      - 'kernel/patches73/06-*.patch'
+      - '.github/workflows/kernel-wfix3.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential bison flex libssl-dev libelf-dev bc patch kmod
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Fetch linux wip/msm8916/7.3 and apply TX stall recovery patch
+        run: |
+          set -e
+          curl -L --retry 5 -sS -o linux.tar.gz \
+            https://codeload.github.com/msm8916-mainline/linux/tar.gz/refs/heads/wip/msm8916/7.3
+          dir=$(tar tzf linux.tar.gz | head -1 | cut -d/ -f1)
+          echo "tarball top dir: $dir"
+          tar xzf linux.tar.gz
+          mv "$dir" linux-7.3.0
+          cd linux-7.3.0
+          for p in ../kernel/patches73/*.patch; do
+            echo "=== applying $p"
+            patch -p1 --fuzz=0 < "$p"
+          done
+          head -5 Makefile
+
+      - name: Configure (base config + XFRM + WCN36XX_DEBUGFS, LOCALVERSION=-msm8916-wfix3)
+        run: |
+          set -e
+          cd linux-7.3.0
+          base64 -d ../kernel/config.xz.b64 | xz -d > .config
+          scripts/config \
+            --enable XFRM_USER --enable INET_ESP --enable INET6_ESP \
+            --enable INET_AH --enable INET6_AH \
+            --enable CRYPTO_SEQIV --enable CRYPTO_ECHAINIV \
+            --enable XFRM_STATISTICS --enable IPV6 \
+            --enable WCN36XX_DEBUGFS \
+            --set-str LOCALVERSION "-msm8916-wfix3"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "=== key options ==="
+          grep -E '^(CONFIG_(XFRM|XFRM_USER|XFRM_STATISTICS|INET_ESP|INET6_ESP|INET_AH|INET6_AH|CRYPTO_SEQIV|CRYPTO_ECHAINIV|IPV6|WCN36XX|WCN36XX_DEBUGFS|LOCALVERSION)=|# CONFIG_(XFRM_USER|INET_ESP|INET6_ESP|INET_AH|INET6_AH|WCN36XX_DEBUGFS) is not set)' .config
+          echo "=== kernelrelease ==="
+          make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- kernelrelease
+
+      - name: Build Image and modules
+        run: |
+          set -e
+          cd linux-7.3.0
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image modules
+          ls -l arch/arm64/boot/Image
+          cp .config ../config-7.3.0-msm8916-wfix3
+          gzip -9 -n -c arch/arm64/boot/Image > ../vmlinuz-7.3.0-msm8916-wfix3
+          rm -rf ../modout
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- INSTALL_MOD_PATH=../modout modules_install
+          cd ../modout/lib/modules
+          ls
+          tar czf ../../../modules-7.3.0-msm8916-wfix3.tar.gz --exclude=build --exclude=source 7.3.0-msm8916-wfix3
+          cd ../../..
+          ls -lh vmlinuz-7.3.0-msm8916-wfix3 modules-7.3.0-msm8916-wfix3.tar.gz
+          tar tzf modules-7.3.0-msm8916-wfix3.tar.gz | grep -E 'wcn36xx\.ko|wcnss_ctrl\.ko|modules\.dep$'
+          echo "ko_count=$(tar tzf modules-7.3.0-msm8916-wfix3.tar.gz | grep -c '\.ko$')"
+
+      - name: Verify
+        run: |
+          set -e
+          zcat vmlinuz-7.3.0-msm8916-wfix3 > /tmp/Image.raw
+          ls -l /tmp/Image.raw
+          strings /tmp/Image.raw | grep -m1 '^Linux version '
+          grep -E '^CONFIG_(LOCALVERSION|XFRM_USER|INET_ESP|INET6_ESP|WCN36XX_DEBUGFS)=' config-7.3.0-msm8916-wfix3
+          strings modout/lib/modules/7.3.0-msm8916-wfix3/kernel/drivers/net/wireless/ath/wcn36xx/wcn36xx.ko | grep -m1 '^vermagic='
+          strings modout/lib/modules/7.3.0-msm8916-wfix3/kernel/drivers/net/wireless/ath/wcn36xx/wcn36xx.ko | grep -m1 'TX stall detected' || true
+          sha256sum vmlinuz-7.3.0-msm8916-wfix3 config-7.3.0-msm8916-wfix3 modules-7.3.0-msm8916-wfix3.tar.gz | tee sha256sum.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kernel-7.3.0-msm8916-wfix3
+          name: Linux 7.3.0-msm8916-wfix3 (wcn36xx TX stall self-recovery on 7.3)
+          body: |
+            Linux 7.3.0-msm8916 (msm8916-mainline wip/msm8916/7.3 branch) with:
+            - all upstream wcn36xx fixes already present (TX ack timer UAF, HAL heap overflow,
+              PRINT_REG_INFO / TRIGGER_BA OOB reads, chan_survey allocation rework)
+            - 06-wcn36xx-tx-stall-recovery.patch re-applied cleanly on 7.3:
+              detect TX queues blocked >2s without progress, reset both DXE TX channels in place,
+              escalate after 3 recoveries within 60s ("TX stall persists ... full reset needed")
+            - CONFIG_XFRM/IPsec + CONFIG_WCN36XX_DEBUGFS=y (tx_stall_test debugfs file)
+
+            Kernel release: 7.3.0-msm8916-wfix3. Install modules-7.3.0-msm8916-wfix3.tar.gz to /lib/modules/
+            (depmod -a 7.3.0-msm8916-wfix3) and replace /boot/vmlinuz.
+          files: |
+            vmlinuz-7.3.0-msm8916-wfix3
+            config-7.3.0-msm8916-wfix3
+            modules-7.3.0-msm8916-wfix3.tar.gz
+            sha256sum.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmlinuz-7.3.0-msm8916-wfix3
+          path: |
+            vmlinuz-7.3.0-msm8916-wfix3
+            config-7.3.0-msm8916-wfix3
+            modules-7.3.0-msm8916-wfix3.tar.gz
+            sha256sum.txt
