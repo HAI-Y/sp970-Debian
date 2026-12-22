@@ -1,0 +1,52 @@
+name: build-dtb-w73
+
+# 针对 msm8916-mainline wip/msm8916/7.3 重新适配 Handsome OpenStick SP970 DTB。
+# 产出 msm8916-handsome-openstick-sp970.dtb（仅构建 DTB，不重编内核）。
+on:
+  push:
+    branches: [kernel-w73]
+    paths:
+      - 'dtb73/msm8916-handsome-openstick-*.dts*'
+      - '.github/workflows/kernel-dtb73.yml'
+  workflow_dispatch:
+
+jobs:
+  dtb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            build-essential bison flex bc libssl-dev libelf-dev
+
+      - name: Fetch linux wip/msm8916/7.3 and build SP970 DTB
+        run: |
+          set -e
+          git clone --depth 1 --branch 'wip/msm8916/7.3' --single-branch \
+            https://github.com/msm8916-mainline/linux.git linux-7.3.0
+          cd linux-7.3.0
+          git log -1 --format='%H %cd %s'
+          cp ../dtb73/msm8916-handsome-openstick-common.dtsi \
+             ../dtb73/msm8916-handsome-openstick-sp970.dts \
+             arch/arm64/boot/dts/qcom/
+          echo 'dtb-y += qcom/msm8916-handsome-openstick-sp970.dtb' \
+            >> arch/arm64/boot/dts/qcom/Makefile
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) dtbs
+          ls -l arch/arm64/boot/dts/qcom/msm8916-handsome-openstick-sp970.dtb
+          cp arch/arm64/boot/dts/qcom/msm8916-handsome-openstick-sp970.dtb \
+             ../msm8916-handsome-openstick-sp970.dtb
+          cd ..
+          sha256sum msm8916-handsome-openstick-sp970.dtb | tee dtb.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sp970-dtb-7.3
+          path: |
+            msm8916-handsome-openstick-sp970.dtb
+            dtb.sha256
