@@ -92,7 +92,7 @@ diff --git a/drivers/net/wireless/ath/wcn36xx/dxe.c b/drivers/net/wireless/ath/w
 +	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
 +
 +	if (schedule)
-+		mod_delayed_work(system_wq, &wcn->tx_stall_work,
++		mod_delayed_work(system_percpu_wq, &wcn->tx_stall_work,
 +				 msecs_to_jiffies(WCN36XX_TX_STALL_TIMEOUT_MS));
 +}
 +
@@ -257,7 +257,7 @@ diff --git a/drivers/net/wireless/ath/wcn36xx/dxe.c b/drivers/net/wireless/ath/w
 +	delay = (long)(since + msecs_to_jiffies(WCN36XX_TX_STALL_TIMEOUT_MS)) -
 +		(long)jiffies;
 +	if (delay > 0) {
-+		mod_delayed_work(system_wq, &wcn->tx_stall_work, delay);
++		mod_delayed_work(system_percpu_wq, &wcn->tx_stall_work, delay);
 +		return;
 +	}
 +
