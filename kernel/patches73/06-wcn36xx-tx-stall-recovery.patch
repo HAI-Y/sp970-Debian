@@ -1,0 +1,410 @@
+diff --git a/drivers/net/wireless/ath/wcn36xx/debug.c b/drivers/net/wireless/ath/wcn36xx/debug.c
+--- a/drivers/net/wireless/ath/wcn36xx/debug.c	2026-12-20 22:53:28.737327200 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/debug.c	2026-12-20 22:54:24.148708600 +0800
+@@ -173,6 +173,24 @@
+ 	.read = read_file_firmware_feature_caps,
+ };
+ 
++static ssize_t write_file_tx_stall_test(struct file *file,
++					const char __user *user_buf,
++					size_t count, loff_t *ppos)
++{
++	struct wcn36xx *wcn = file->private_data;
++
++	/* Simulate a blocked TX path: the stall watchdog should recover it */
++	ieee80211_stop_queues(wcn->hw);
++	wcn36xx_dxe_tx_note_blocked(wcn);
++
++	return count;
++}
++
++static const struct file_operations fops_wcn36xx_tx_stall_test = {
++	.open = simple_open,
++	.write = write_file_tx_stall_test,
++};
++
+ #define ADD_FILE(name, mode, fop, priv_data)		\
+ 	do {							\
+ 		struct dentry *d;				\
+@@ -202,6 +220,7 @@
+ 	ADD_FILE(dump, 0200, &fops_wcn36xx_dump, wcn);
+ 	ADD_FILE(firmware_feat_caps, 0200,
+ 		 &fops_wcn36xx_firmware_feat_caps, wcn);
++	ADD_FILE(tx_stall_test, 0200, &fops_wcn36xx_tx_stall_test, wcn);
+ }
+ 
+ void wcn36xx_debugfs_exit(struct wcn36xx *wcn)
+diff --git a/drivers/net/wireless/ath/wcn36xx/debug.h b/drivers/net/wireless/ath/wcn36xx/debug.h
+--- a/drivers/net/wireless/ath/wcn36xx/debug.h	2026-12-20 22:53:28.819367000 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/debug.h	2026-12-20 22:54:24.128434300 +0800
+@@ -32,6 +32,7 @@
+ 	struct wcn36xx_dfs_file file_bmps_switcher;
+ 	struct wcn36xx_dfs_file file_dump;
+ 	struct wcn36xx_dfs_file file_firmware_feat_caps;
++	struct wcn36xx_dfs_file file_tx_stall_test;
+ };
+ 
+ void wcn36xx_debugfs_init(struct wcn36xx *wcn);
+diff --git a/drivers/net/wireless/ath/wcn36xx/dxe.c b/drivers/net/wireless/ath/wcn36xx/dxe.c
+--- a/drivers/net/wireless/ath/wcn36xx/dxe.c	2026-12-20 22:53:29.801909500 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/dxe.c	2026-12-20 22:55:00.497189600 +0800
+@@ -22,6 +22,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/soc/qcom/smem_state.h>
+ #include "wcn36xx.h"
+@@ -369,6 +370,7 @@
+ 
+ 	ieee80211_tx_status_irqsafe(wcn->hw, skb);
+ 	ieee80211_wake_queues(wcn->hw);
++	wcn36xx_dxe_tx_note_progress(wcn);
+ }
+ 
+ static void wcn36xx_dxe_tx_timer(struct timer_list *t)
+@@ -395,6 +397,216 @@
+ 
+ 	ieee80211_tx_status_irqsafe(wcn->hw, skb);
+ 	ieee80211_wake_queues(wcn->hw);
++	wcn36xx_dxe_tx_note_progress(wcn);
++}
++
++/*
++ * Track periods during which the driver has stopped the mac80211 TX queues
++ * (waiting for a TX ack indication or waiting for a full descriptor ring to
++ * drain). If no progress is made within WCN36XX_TX_STALL_TIMEOUT_MS the TX
++ * engine is considered stalled and wcn36xx_dxe_tx_recover() resets the two
++ * DXE TX channels.
++ */
++void wcn36xx_dxe_tx_note_blocked(struct wcn36xx *wcn)
++{
++	unsigned long flags;
++	bool schedule = false;
++
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	if (!wcn->tx_blocked) {
++		wcn->tx_blocked = true;
++		wcn->tx_blocked_since = jiffies;
++		schedule = true;
++	}
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
++
++	if (schedule)
++		mod_delayed_work(system_wq, &wcn->tx_stall_work,
++				 msecs_to_jiffies(WCN36XX_TX_STALL_TIMEOUT_MS));
++}
++
++void wcn36xx_dxe_tx_note_progress(struct wcn36xx *wcn)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	wcn->tx_blocked = false;
++	wcn->tx_last_progress = jiffies;
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
++}
++
++static struct wcn36xx_dxe_ctl *wcn36xx_dxe_first_ctl(struct wcn36xx_dxe_ch *ch)
++{
++	struct wcn36xx_dxe_ctl *ctl = ch->head_blk_ctl;
++	int i;
++
++	for (i = 0; i < ch->desc_num; i++) {
++		if (!ctl->ctl_blk_order)
++			return ctl;
++		ctl = ctl->next;
++	}
++
++	return ch->head_blk_ctl;
++}
++
++static void wcn36xx_dxe_tx_ch_reset(struct wcn36xx *wcn,
++				    struct wcn36xx_dxe_ch *ch,
++				    struct wcn36xx_dxe_mem_pool *pool,
++				    u32 ctrl_base,
++				    int next_desc_reg, int dest_reg,
++				    u32 dxe_wq)
++{
++	struct wcn36xx_dxe_ctl *base, *cur;
++	unsigned long flags;
++	int i;
++
++	/* Stop the channel DMA engine before touching the ring */
++	spin_lock_irqsave(&ch->lock, flags);
++	wcn36xx_dxe_write_register(wcn, ch->reg_ctrl,
++				   ch->def_ctrl | WCN36xx_DXE_CH_CTRL_STOP);
++	spin_unlock_irqrestore(&ch->lock, flags);
++	usleep_range(200, 300);
++
++	spin_lock_irqsave(&ch->lock, flags);
++	base = wcn36xx_dxe_first_ctl(ch);
++
++	cur = base;
++	for (i = 0; i < ch->desc_num; i++) {
++		if (cur->skb) {
++			struct ieee80211_tx_info *info;
++
++			info = IEEE80211_SKB_CB(cur->skb);
++			dma_unmap_single(wcn->dev, cur->desc->src_addr_l,
++					 cur->skb->len, DMA_TO_DEVICE);
++			info->flags &= ~IEEE80211_TX_STAT_ACK;
++			ieee80211_tx_status_irqsafe(wcn->hw, cur->skb);
++			cur->skb = NULL;
++		}
++		cur->desc->ctrl = ctrl_base;
++		cur->desc->fr_len = 0;
++		cur->desc->src_addr_l = 0;
++		cur->desc->dst_addr_l = dxe_wq;
++		cur->desc->src_addr_h = 0;
++		cur->desc->dst_addr_h = 0;
++		cur = cur->next;
++	}
++
++	ch->head_blk_ctl = base;
++	ch->tail_blk_ctl = base;
++	wcn36xx_dxe_init_tx_bd(ch, pool);
++
++	wcn36xx_dxe_write_register(wcn, next_desc_reg, base->desc_phy_addr);
++	wcn36xx_dxe_write_register(wcn, dest_reg, dxe_wq);
++	wmb();
++	/* Re-enable (restart) the channel with the fresh ring */
++	wcn36xx_dxe_write_register(wcn, ch->reg_ctrl, ch->def_ctrl);
++	spin_unlock_irqrestore(&ch->lock, flags);
++}
++
++void wcn36xx_dxe_tx_recover(struct wcn36xx *wcn)
++{
++	const u32 tx_mask = WCN36XX_INT_MASK_CHAN_TX_L |
++			    WCN36XX_INT_MASK_CHAN_TX_H;
++	struct sk_buff *ack_skb;
++	unsigned long flags;
++	int reg_data;
++
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	ack_skb = wcn->tx_ack_skb;
++	wcn->tx_ack_skb = NULL;
++	del_timer(&wcn->tx_ack_timer);
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
++
++	if (ack_skb) {
++		IEEE80211_SKB_CB(ack_skb)->flags &= ~IEEE80211_TX_STAT_ACK;
++		ieee80211_tx_status_irqsafe(wcn->hw, ack_skb);
++	}
++
++	/* Mask TX channel interrupts while resetting the rings */
++	wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_INT_MASK_REG, &reg_data);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_INT_MASK_REG,
++				   reg_data & ~tx_mask);
++
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_ERR_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_DONE_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_ED_CLR, tx_mask);
++
++	wcn36xx_dxe_tx_ch_reset(wcn, &wcn->dxe_tx_l_ch, &wcn->data_mem_pool,
++				WCN36XX_DXE_CTRL_TX_L,
++				WCN36XX_DXE_CH_NEXT_DESC_ADDR_TX_L,
++				WCN36XX_DXE_CH_DEST_ADDR_TX_L,
++				WCN36XX_DXE_WQ_TX_L(wcn));
++	wcn36xx_dxe_tx_ch_reset(wcn, &wcn->dxe_tx_h_ch, &wcn->mgmt_mem_pool,
++				WCN36XX_DXE_CTRL_TX_H,
++				WCN36XX_DXE_CH_NEXT_DESC_ADDR_TX_H,
++				WCN36XX_DXE_CH_DEST_ADDR_TX_H,
++				WCN36XX_DXE_WQ_TX_H(wcn));
++
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_ERR_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_DONE_CLR, tx_mask);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_0_INT_ED_CLR, tx_mask);
++
++	/* Re-enable TX channel interrupts */
++	wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_INT_MASK_REG, &reg_data);
++	wcn36xx_dxe_write_register(wcn, WCN36XX_DXE_INT_MASK_REG,
++				   reg_data | tx_mask);
++
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	wcn->tx_blocked = false;
++	wcn->queues_stopped = false;
++	wcn->tx_stall_recoveries++;
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
++
++	ieee80211_wake_queues(wcn->hw);
++}
++
++static void wcn36xx_tx_stall_work(struct work_struct *work)
++{
++	struct wcn36xx *wcn = container_of(to_delayed_work(work),
++					   struct wcn36xx, tx_stall_work);
++	unsigned long flags, since;
++	long delay;
++	bool blocked;
++
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	blocked = wcn->tx_blocked;
++	since = wcn->tx_blocked_since;
++	if (blocked && time_after(wcn->tx_last_progress, since)) {
++		/* TX made progress since the queue was stopped */
++		wcn->tx_blocked = false;
++		blocked = false;
++	}
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
++
++	if (!blocked)
++		return;
++
++	delay = (long)(since + msecs_to_jiffies(WCN36XX_TX_STALL_TIMEOUT_MS)) -
++		(long)jiffies;
++	if (delay > 0) {
++		mod_delayed_work(system_wq, &wcn->tx_stall_work, delay);
++		return;
++	}
++
++	if (time_after(jiffies, wcn->tx_stall_last_recover + 60 * HZ))
++		wcn->tx_stall_streak = 0;
++
++	if (wcn->tx_stall_streak >= WCN36XX_TX_STALL_MAX_STREAK) {
++		wcn36xx_err("TX stall persists after %u recovery attempts, full reset needed\n",
++			    wcn->tx_stall_streak);
++		return;
++	}
++
++	wcn->tx_stall_streak++;
++	wcn->tx_stall_last_recover = jiffies;
++	wcn36xx_warn("TX stall detected (TX blocked for %u ms), resetting TX channels (attempt %u)\n",
++		     jiffies_to_msecs(jiffies - since), wcn->tx_stall_streak);
++
++	wcn36xx_dxe_tx_recover(wcn);
++	wcn36xx_info("TX path recovered after stall (total %u)\n",
++		     wcn->tx_stall_recoveries);
+ }
+ 
+ static void reap_tx_dxes(struct wcn36xx *wcn, struct wcn36xx_dxe_ch *ch)
+@@ -440,9 +652,11 @@
+ 			if (wcn->queues_stopped) {
+ 				wcn->queues_stopped = false;
+ 				ieee80211_wake_queues(wcn->hw);
++				wcn36xx_dxe_tx_note_progress(wcn);
+ 			}
+ 
+ 			ctl->skb = NULL;
++			wcn->tx_last_progress = jiffies;
+ 		}
+ 		ctl = ctl->next;
+ 	} while (ctl != ch->head_blk_ctl);
+@@ -899,6 +1113,7 @@
+ 
+ int wcn36xx_dxe_init(struct wcn36xx *wcn)
+ {
++	unsigned long flags;
+ 	int reg_data = 0, ret;
+ 
+ 	reg_data = WCN36XX_DXE_REG_RESET;
+@@ -1022,6 +1237,12 @@
+ 		goto out_err_irq;
+ 
+ 	timer_setup(&wcn->tx_ack_timer, wcn36xx_dxe_tx_timer, 0);
++	INIT_DELAYED_WORK(&wcn->tx_stall_work, wcn36xx_tx_stall_work);
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	wcn->tx_blocked = false;
++	wcn->tx_stall_streak = 0;
++	wcn->tx_stall_recoveries = 0;
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
+ 
+ 	/* Enable channel interrupts */
+ 	wcn36xx_dxe_enable_ch_int(wcn, WCN36XX_INT_MASK_CHAN_TX_L);
+@@ -1045,6 +1266,7 @@
+ 
+ void wcn36xx_dxe_deinit(struct wcn36xx *wcn)
+ {
++	unsigned long flags;
+ 	int reg_data = 0;
+ 
+ 	/* Disable channel interrupts */
+@@ -1055,7 +1277,11 @@
+ 
+ 	free_irq(wcn->tx_irq, wcn);
+ 	free_irq(wcn->rx_irq, wcn);
++	cancel_delayed_work_sync(&wcn->tx_stall_work);
+ 	timer_shutdown_sync(&wcn->tx_ack_timer);
++	spin_lock_irqsave(&wcn->dxe_lock, flags);
++	wcn->tx_blocked = false;
++	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
+ 
+ 	if (wcn->tx_ack_skb) {
+ 		ieee80211_tx_status_irqsafe(wcn->hw, wcn->tx_ack_skb);
+diff --git a/drivers/net/wireless/ath/wcn36xx/dxe.h b/drivers/net/wireless/ath/wcn36xx/dxe.h
+--- a/drivers/net/wireless/ath/wcn36xx/dxe.h	2026-12-20 22:53:29.003913400 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/dxe.h	2026-12-20 22:54:24.019620000 +0800
+@@ -468,4 +468,12 @@
+ 			 bool is_low);
+ int wcn36xx_dxe_tx_flush(struct wcn36xx *wcn);
+ void wcn36xx_dxe_tx_ack_ind(struct wcn36xx *wcn, u32 status);
++
++/* TX stall detection/recovery */
++#define WCN36XX_TX_STALL_TIMEOUT_MS	2000
++#define WCN36XX_TX_STALL_MAX_STREAK	3
++
++void wcn36xx_dxe_tx_note_blocked(struct wcn36xx *wcn);
++void wcn36xx_dxe_tx_note_progress(struct wcn36xx *wcn);
++void wcn36xx_dxe_tx_recover(struct wcn36xx *wcn);
+ #endif	/* _DXE_H_ */
+diff --git a/drivers/net/wireless/ath/wcn36xx/txrx.c b/drivers/net/wireless/ath/wcn36xx/txrx.c
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c	2026-12-20 22:53:29.490923300 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c	2026-12-20 22:54:24.125927200 +0800
+@@ -686,6 +686,7 @@
+ 		 * until the ack status gets back.
+ 		 */
+ 		ieee80211_stop_queues(wcn->hw);
++		wcn36xx_dxe_tx_note_blocked(wcn);
+ 
+ 		/* Request ack indication from the firmware */
+ 		bd.tx_comp = 1;
+@@ -702,9 +703,16 @@
+ 	bd.tx_bd_sign = 0xbdbdbdbd;
+ 
+ 	ret = wcn36xx_dxe_tx_frame(wcn, vif_priv, &bd, skb, is_low);
+-	if (unlikely(ret && ack_ind)) {
+-		/* If the skb has not been transmitted, resume TX queue */
+-		ieee80211_wake_queues(wcn->hw);
++	if (unlikely(ret)) {
++		if (ret == -EBUSY) {
++			/* Ring is full: queues were stopped, watch for a stall */
++			wcn36xx_dxe_tx_note_blocked(wcn);
++		}
++		if (ack_ind) {
++			/* If the skb has not been transmitted, resume TX queue */
++			ieee80211_wake_queues(wcn->hw);
++			wcn36xx_dxe_tx_note_progress(wcn);
++		}
+ 	}
+ 
+ 	return ret;
+diff --git a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
+--- a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h	2026-12-20 22:53:29.618652200 +0800
++++ b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h	2026-12-20 22:55:00.475093000 +0800
+@@ -21,6 +21,7 @@
+ #include <linux/in6.h>
+ #include <linux/printk.h>
+ #include <linux/spinlock.h>
++#include <linux/workqueue.h>
+ #include <net/mac80211.h>
+ 
+ #include "hal.h"
+@@ -283,6 +284,15 @@
+ 	struct sk_buff		*tx_ack_skb;
+ 	struct timer_list	tx_ack_timer;
+ 
++	/* TX stall detection and recovery */
++	struct delayed_work	tx_stall_work;
++	bool			tx_blocked;
++	unsigned long		tx_blocked_since;
++	unsigned long		tx_last_progress;
++	unsigned int		tx_stall_streak;
++	unsigned long		tx_stall_last_recover;
++	unsigned int		tx_stall_recoveries;
++
+ 	/* For A-MSDU re-aggregation */
+ 	struct sk_buff_head amsdu;
+ 
