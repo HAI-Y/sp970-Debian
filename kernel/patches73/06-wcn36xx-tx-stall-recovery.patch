@@ -185,7 +185,7 @@ diff --git a/drivers/net/wireless/ath/wcn36xx/dxe.c b/drivers/net/wireless/ath/w
 +	spin_lock_irqsave(&wcn->dxe_lock, flags);
 +	ack_skb = wcn->tx_ack_skb;
 +	wcn->tx_ack_skb = NULL;
-+	del_timer(&wcn->tx_ack_timer);
++	timer_delete(&wcn->tx_ack_timer);
 +	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
 +
 +	if (ack_skb) {
