@@ -34,7 +34,7 @@ jobs:
           cp ../dtb73/msm8916-handsome-openstick-common.dtsi \
              ../dtb73/msm8916-handsome-openstick-sp970.dts \
              arch/arm64/boot/dts/qcom/
-          echo 'dtb-y += qcom/msm8916-handsome-openstick-sp970.dtb' \
+          echo 'dtb-y += msm8916-handsome-openstick-sp970.dtb' \
             >> arch/arm64/boot/dts/qcom/Makefile
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) dtbs
